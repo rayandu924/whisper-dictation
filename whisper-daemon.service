@@ -1,0 +1,13 @@
+[Unit]
+Description=Whisper Speech-to-Text Daemon (GPU)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/home/rayandu924/.local/bin/whisper-daemon-start.sh
+Restart=on-failure
+RestartSec=5
+Environment=DISPLAY=:0
+
+[Install]
+WantedBy=default.target

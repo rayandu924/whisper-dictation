@@ -1,0 +1,168 @@
+#!/bin/bash
+# Whisper French dictation - OPTIMIZED VERSION
+# Uses GPU + daemon (model stays in memory) for instant transcription
+# Toggle: Alt+D to start recording, Alt+D again to stop and transcribe
+
+SOCKET_PATH="/tmp/whisper-daemon.sock"
+PID_FILE="/tmp/whisper-recording.pid"
+AUDIO_RAW="/tmp/whisper-audio.raw"
+AUDIO_WAV="/tmp/whisper-audio.wav"
+DAEMON_SCRIPT="$HOME/.local/bin/whisper-daemon-start.sh"
+LAST_ACTION_FILE="/tmp/whisper-last-action"
+DEBOUNCE_MS=1500  # 1.5 secondes minimum entre les actions
+SESSION_ID="whisper-$$-$(date +%s)"  # ID unique pour la session de streaming
+USE_STREAMING=false  # Désactivé - transcription complète à la fin (meilleure précision)
+
+# Debounce: évite les doubles pressions accidentelles
+check_debounce() {
+    local now_ms=$(($(date +%s%N) / 1000000))
+    if [ -f "$LAST_ACTION_FILE" ]; then
+        local last_ms=$(cat "$LAST_ACTION_FILE" 2>/dev/null || echo 0)
+        local diff=$((now_ms - last_ms))
+        if [ "$diff" -lt "$DEBOUNCE_MS" ]; then
+            # Trop rapide, ignorer silencieusement
+            exit 0
+        fi
+    fi
+    echo "$now_ms" > "$LAST_ACTION_FILE"
+}
+
+check_debounce
+
+# Ensure daemon is running (model loaded in GPU memory)
+ensure_daemon() {
+    if [ ! -S "$SOCKET_PATH" ]; then
+        notify-send -t 2000 "🚀 Démarrage Whisper" "Chargement du modèle GPU..."
+        nohup python3 "$DAEMON_SCRIPT" > /tmp/whisper-daemon.log 2>&1 &
+        # Wait for daemon to be ready (max 15s for model loading)
+        for i in {1..30}; do
+            sleep 0.5
+            if [ -S "$SOCKET_PATH" ]; then
+                # Test connection
+                if echo "PING" | nc -UN "$SOCKET_PATH" 2>/dev/null | grep -q "PONG"; then
+                    notify-send -t 1500 "✅ Whisper prêt" "GPU activé"
+                    return 0
+                fi
+            fi
+        done
+        notify-send -t 3000 "❌ Erreur" "Daemon non démarré"
+        return 1
+    fi
+    return 0
+}
+
+# Send transcription request to daemon
+transcribe_via_daemon() {
+    local audio_file="$1"
+    # -N closes connection after stdin EOF for fast response
+    echo "TRANSCRIBE:$audio_file" | nc -UN "$SOCKET_PATH" 2>/dev/null
+}
+
+if [ -f "$PID_FILE" ]; then
+    # ============ STOP RECORDING & TRANSCRIBE ============
+    PID_DATA=$(cat "$PID_FILE")
+    PID=$(echo "$PID_DATA" | cut -d: -f1)
+    SAVED_SESSION_ID=$(echo "$PID_DATA" | cut -d: -f2)
+
+    # Utiliser SIGINT (comme Ctrl+C) pour un arrêt propre qui flush le buffer
+    kill -INT $PID 2>/dev/null
+
+    # Attendre que parec termine proprement (max 500ms)
+    for i in {1..10}; do
+        if ! kill -0 $PID 2>/dev/null; then
+            break
+        fi
+        sleep 0.05
+    done
+
+    # Force kill si toujours actif
+    kill -9 $PID 2>/dev/null
+
+    # Sync filesystem pour s'assurer que tout est écrit
+    sync
+
+    rm -f "$PID_FILE"
+
+    # Quick feedback sound
+    paplay /usr/share/sounds/freedesktop/stereo/message.oga 2>/dev/null &
+
+    # Check if we have audio
+    if [ ! -f "$AUDIO_RAW" ] || [ ! -s "$AUDIO_RAW" ]; then
+        notify-send -t 2000 "⚠️ Pas d'audio" "Réessayez"
+        rm -f "$AUDIO_RAW"
+        # Arrêter le streaming même si pas d'audio
+        echo "STREAM_STOP:$SAVED_SESSION_ID" | nc -UN "$SOCKET_PATH" 2>/dev/null
+        exit 1
+    fi
+
+    notify-send -t 1000 "⚡ Finalisation..." "Transcription streaming..."
+
+    # Mode streaming: récupérer le résultat (la plupart déjà transcrit en parallèle)
+    if [ "$USE_STREAMING" = true ] && [ -n "$SAVED_SESSION_ID" ]; then
+        TEXT=$(echo "STREAM_STOP:$SAVED_SESSION_ID" | nc -UN "$SOCKET_PATH" 2>/dev/null)
+    else
+        # Fallback: transcription classique
+        ffmpeg -y -f s16le -ar 16000 -ac 1 -i "$AUDIO_RAW" "$AUDIO_WAV" 2>/dev/null
+
+        if ! ensure_daemon; then
+            notify-send -t 1500 "⚠️ Fallback CPU" "Daemon non disponible"
+            TEXT=$(python3 << 'PYEOF'
+from faster_whisper import WhisperModel
+model = WhisperModel("small", device="cuda", compute_type="int8")
+segments, _ = model.transcribe("/tmp/whisper-audio.wav", language="fr", beam_size=1, vad_filter=True)
+print(" ".join([s.text.strip() for s in segments]), end='')
+PYEOF
+)
+        else
+            TEXT=$(transcribe_via_daemon "$AUDIO_WAV")
+        fi
+    fi
+
+    # En mode streaming, le texte est déjà collé au fur et à mesure
+    if [ "$USE_STREAMING" = true ]; then
+        if [ -n "$TEXT" ] && [[ ! "$TEXT" =~ ^ERROR ]]; then
+            notify-send -t 1500 "✅ Terminé" "Transcription complète"
+        else
+            notify-send -t 2000 "⚠️ Échec" "Parlez plus fort ou réessayez"
+        fi
+    else
+        # Mode classique: coller le résultat à la fin
+        if [ -n "$TEXT" ] && [[ ! "$TEXT" =~ ^ERROR ]]; then
+            echo -n "$TEXT" | xclip -selection clipboard
+            sleep 0.05
+            xdotool key --clearmodifiers ctrl+shift+v 2>/dev/null || xdotool key --clearmodifiers ctrl+v
+            notify-send -t 1500 "✅ Terminé" "${TEXT:0:50}..."
+        else
+            notify-send -t 2000 "⚠️ Échec" "Parlez plus fort ou réessayez"
+        fi
+    fi
+
+    # Cleanup
+    rm -f "$AUDIO_RAW" "$AUDIO_WAV"
+
+else
+    # ============ START RECORDING ============
+
+    # Ensure daemon is running first (needed for streaming)
+    if ! ensure_daemon; then
+        notify-send -t 2000 "❌ Erreur" "Daemon non disponible"
+        exit 1
+    fi
+
+    # Feedback sound
+    paplay /usr/share/sounds/freedesktop/stereo/bell.oga 2>/dev/null &
+
+    notify-send -t 2000 "🎤 Enregistrement" "Parlez maintenant..."
+
+    # Record audio (16kHz mono, optimal for Whisper)
+    # --latency-msec=50 réduit le buffer pour capturer jusqu'à la dernière phrase
+    parec --format=s16le --rate=16000 --channels=1 --latency-msec=50 --raw "$AUDIO_RAW" &
+    RECORD_PID=$!
+    echo "$RECORD_PID:$SESSION_ID" > "$PID_FILE"
+
+    # Démarrer la transcription streaming en parallèle (transcrit pendant l'enregistrement)
+    if [ "$USE_STREAMING" = true ]; then
+        sleep 0.2  # Laisser le fichier audio se créer
+        echo "STREAM_START:$SESSION_ID:$AUDIO_RAW:fr" | nc -UN "$SOCKET_PATH" 2>/dev/null &
+    fi
+fi

@@ -1,0 +1,13 @@
+[Unit]
+Description=Whisper Push-to-Talk (maintenir G6/F18)
+After=whisper-daemon.service
+Wants=whisper-daemon.service
+
+[Service]
+Type=simple
+ExecStart=/home/rayandu924/.local/bin/whisper-ptt
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
